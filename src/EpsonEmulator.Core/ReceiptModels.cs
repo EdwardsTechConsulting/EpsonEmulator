@@ -15,9 +15,24 @@ namespace EpsonEmulator.Core
         public string CompletionReason { get; set; } = "ConnectionClosed";
         public string RawBytesBase64 { get; set; } = "";
         public string SavedJsonPath { get; set; } = "";
+        public string ConnectionId { get; set; } = "";
+        public string CapturePath { get; set; } = "";
+        public string ReplaySourcePath { get; set; } = "";
+        public string OriginalJobId { get; set; } = "";
         public List<ReceiptElement> Elements { get; set; } = new List<ReceiptElement>();
         public List<PrinterEvent> Events { get; set; } = new List<PrinterEvent>();
         public List<CommandDiagnostic> Diagnostics { get; set; } = new List<CommandDiagnostic>();
+        public List<ReceiptTicket> Tickets { get; set; } = new List<ReceiptTicket>();
+    }
+
+    public sealed class ReceiptTicket
+    {
+        public int Number { get; set; }
+        public int StartOffset { get; set; }
+        public int ByteCount { get; set; }
+        public int ElementStartIndex { get; set; }
+        public int ElementCount { get; set; }
+        public string CompletionReason { get; set; } = "EndOfJob";
     }
 
     public sealed class ReceiptElement

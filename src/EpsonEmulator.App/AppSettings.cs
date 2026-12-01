@@ -8,6 +8,8 @@ namespace EpsonEmulator.App
     {
         public string BindAddress { get; set; } = "0.0.0.0";
         public int Port { get; set; } = 9100;
+        public bool ToastMode { get; set; }
+        public bool CaptureWireTraffic { get; set; }
         public string OutputDirectory { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "EscPosJobs");
 
         public static string SettingsPath

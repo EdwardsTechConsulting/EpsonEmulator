@@ -11,6 +11,9 @@ namespace EpsonEmulator.Core
         private readonly List<PrinterEvent> _events = new List<PrinterEvent>();
         private readonly List<CommandDiagnostic> _diagnostics = new List<CommandDiagnostic>();
         private readonly List<TextSpan> _currentSpans = new List<TextSpan>();
+        private readonly List<ReceiptTicket> _tickets = new List<ReceiptTicket>();
+        private int _ticketStartOffset;
+        private int _ticketElementStart;
         private TextStyle _style = new TextStyle();
         private string _alignment = "Left";
 
@@ -63,6 +66,7 @@ namespace EpsonEmulator.Core
             }
 
             FlushLine();
+            CompleteTicket(bytes.Length, "EndOfJob");
             return new ReceiptJob
             {
                 ReceivedAt = DateTimeOffset.Now,
@@ -72,9 +76,10 @@ namespace EpsonEmulator.Core
                 Status = _diagnostics.Any(d => d.Severity == "Error") ? "CompletedWithErrors" : "Completed",
                 CompletionReason = completionReason ?? "ConnectionClosed",
                 RawBytesBase64 = Convert.ToBase64String(bytes),
-                Elements = _elements,
-                Events = _events,
-                Diagnostics = _diagnostics
+                Elements = _elements.ToList(),
+                Events = _events.ToList(),
+                Diagnostics = _diagnostics.ToList(),
+                Tickets = _tickets.ToList()
             };
         }
 
@@ -84,6 +89,9 @@ namespace EpsonEmulator.Core
             _events.Clear();
             _diagnostics.Clear();
             _currentSpans.Clear();
+            _tickets.Clear();
+            _ticketStartOffset = 0;
+            _ticketElementStart = 0;
             _style = new TextStyle();
             _alignment = "Left";
         }
@@ -92,8 +100,7 @@ namespace EpsonEmulator.Core
         {
             if (offset + 1 >= bytes.Length)
             {
-                AddDiagnostic(offset, "ESC", "Truncated ESC command.", bytes, offset, 1);
-                return bytes.Length;
+                return Truncated(bytes, offset, "ESC");
             }
 
             var command = bytes[offset + 1];
@@ -130,10 +137,20 @@ namespace EpsonEmulator.Core
                     _style.CodePage = CodePageName(bytes[offset + 2]);
                     AddEvent("Command", offset, "CodePage", _style.CodePage);
                     return offset + 3;
+                case 0x24:
+                case 0x5C:
+                    if (!Has(bytes, offset, 4)) return Truncated(bytes, offset, "ESC position");
+                    var position = bytes[offset + 2] + 256 * bytes[offset + 3];
+                    if (command == 0x5C) position = (short)position;
+                    AddEvent("Command", offset, command == 0x24 ? "AbsolutePosition" : "RelativePosition", position.ToString());
+                    return offset + 4;
+                case 0x2A:
+                    return ParseBitImage(bytes, offset);
                 case 0x69:
                 case 0x6D:
                     FlushLine();
                     AddEvent("Cut", offset, command == 0x69 ? "FullCut" : "PartialCut", "");
+                    CompleteTicket(offset + 2, "Cut");
                     return offset + 2;
                 default:
                     AddDiagnostic(offset, "ESC", "Unknown or unsupported ESC command.", bytes, offset, Math.Min(2, bytes.Length - offset));
@@ -145,8 +162,7 @@ namespace EpsonEmulator.Core
         {
             if (offset + 1 >= bytes.Length)
             {
-                AddDiagnostic(offset, "GS", "Truncated GS command.", bytes, offset, 1);
-                return bytes.Length;
+                return Truncated(bytes, offset, "GS");
             }
 
             var command = bytes[offset + 1];
@@ -159,10 +175,9 @@ namespace EpsonEmulator.Core
                     AddEvent("Command", offset, "TextScale", _style.WidthMultiplier + "x" + _style.HeightMultiplier);
                     return offset + 3;
                 case 0x56:
-                    FlushLine();
-                    var cutBytes = Has(bytes, offset, 3) ? 3 : 2;
-                    AddEvent("Cut", offset, "PaperCut", "");
-                    return offset + cutBytes;
+                    return ParseCut(bytes, offset);
+                case 0x76:
+                    return ParseRasterImage(bytes, offset);
                 case 0x6B:
                     return ParseBarcode(bytes, offset);
                 case 0x28:
@@ -171,6 +186,76 @@ namespace EpsonEmulator.Core
                     AddDiagnostic(offset, "GS", "Unknown or unsupported GS command.", bytes, offset, Math.Min(2, bytes.Length - offset));
                     return offset + 2;
             }
+        }
+
+        private int ParseBitImage(byte[] bytes, int offset)
+        {
+            if (!Has(bytes, offset, 5)) return Truncated(bytes, offset, "ESC * header");
+            var mode = bytes[offset + 2];
+            if (mode != 0 && mode != 1 && mode != 32 && mode != 33)
+                return Invalid(bytes, offset, "ESC *", "Invalid bit-image mode; remaining data was not decoded as text.");
+            var columns = bytes[offset + 3] + 256 * bytes[offset + 4];
+            var height = mode < 32 ? 8 : 24;
+            var length = columns * (height / 8);
+            if (!Has(bytes, offset, 5L + length)) return Truncated(bytes, offset, "ESC * image payload");
+            FlushLine();
+            var dimensions = columns + "x" + height;
+            AddPlaceholder("Image", "Bit image", dimensions);
+            AddEvent("Image", offset, "ESC *", dimensions);
+            return offset + 5 + length;
+        }
+
+        private int ParseRasterImage(byte[] bytes, int offset)
+        {
+            if (!Has(bytes, offset, 8)) return Truncated(bytes, offset, "GS v 0 header");
+            var mode = bytes[offset + 3];
+            if (bytes[offset + 2] != 0x30 || !((mode <= 3) || (mode >= 48 && mode <= 51)))
+                return Invalid(bytes, offset, "GS v 0", "Invalid raster-image header; remaining data was not decoded as text.");
+            var widthBytes = bytes[offset + 4] + 256 * bytes[offset + 5];
+            var height = bytes[offset + 6] + 256 * bytes[offset + 7];
+            // The declared size can exceed Int32.MaxValue. Check it before casting or allocating.
+            var length = (long)widthBytes * height;
+            if (!Has(bytes, offset, 8L + length)) return Truncated(bytes, offset, "GS v 0 image payload");
+            FlushLine();
+            var dimensions = (widthBytes * 8) + "x" + height;
+            AddPlaceholder("Image", "Raster image", dimensions);
+            AddEvent("Image", offset, "GS v 0", dimensions);
+            return offset + 8 + (int)length;
+        }
+
+        private int ParseCut(byte[] bytes, int offset)
+        {
+            if (!Has(bytes, offset, 3)) return Truncated(bytes, offset, "GS V mode");
+            var mode = bytes[offset + 2];
+            var hasFeed = mode == 65 || mode == 66 || mode == 97 || mode == 98 || mode == 103 || mode == 104;
+            if (!hasFeed && mode != 0 && mode != 1 && mode != 48 && mode != 49)
+                return Invalid(bytes, offset, "GS V", "Invalid cut mode; remaining data was not decoded as text.");
+            var length = hasFeed ? 4 : 3;
+            if (!Has(bytes, offset, length)) return Truncated(bytes, offset, "GS V feed parameter");
+            FlushLine();
+            AddEvent("Cut", offset, "PaperCut", "Mode=" + mode + (hasFeed ? "; Feed=" + bytes[offset + 3] : ""));
+            CompleteTicket(offset + length, "Cut");
+            return offset + length;
+        }
+
+        private void CompleteTicket(int endOffset, string completionReason)
+        {
+            // Empty cuts and trailing reset/feed commands do not represent another printed ticket.
+            var elementCount = _elements.Count - _ticketElementStart;
+            if (elementCount > 0)
+            {
+                _tickets.Add(new ReceiptTicket
+                {
+                    Number = _tickets.Count + 1,
+                    StartOffset = _ticketStartOffset,
+                    ByteCount = endOffset - _ticketStartOffset,
+                    ElementStartIndex = _ticketElementStart,
+                    ElementCount = elementCount,
+                    CompletionReason = completionReason
+                });
+            }
+            _ticketStartOffset = endOffset;
+            _ticketElementStart = _elements.Count;
         }
 
         private int ParseBarcode(byte[] bytes, int offset)
@@ -278,11 +363,12 @@ namespace EpsonEmulator.Core
             _events.Add(new PrinterEvent { Type = type, Offset = offset, Name = name, Data = data ?? "" });
         }
 
-        private void AddDiagnostic(int offset, string command, string message, byte[] bytes, int start, int count)
+        private void AddDiagnostic(int offset, string command, string message, byte[] bytes, int start, int count, string severity = "Info")
         {
             _diagnostics.Add(new CommandDiagnostic
             {
                 Offset = offset,
+                Severity = severity,
                 Command = command,
                 Message = message,
                 BytesHex = BitConverter.ToString(bytes, start, Math.Max(0, count)).Replace("-", " ")
@@ -291,13 +377,19 @@ namespace EpsonEmulator.Core
 
         private int Truncated(byte[] bytes, int offset, string command)
         {
-            AddDiagnostic(offset, command, "Truncated command payload.", bytes, offset, bytes.Length - offset);
+            AddDiagnostic(offset, command, "Truncated command payload.", bytes, offset, bytes.Length - offset, "Error");
             return bytes.Length;
         }
 
-        private static bool Has(byte[] bytes, int offset, int count)
+        private int Invalid(byte[] bytes, int offset, string command, string message)
         {
-            return offset + count <= bytes.Length;
+            AddDiagnostic(offset, command, message, bytes, offset, Math.Min(8, bytes.Length - offset), "Error");
+            return bytes.Length;
+        }
+
+        private static bool Has(byte[] bytes, int offset, long count)
+        {
+            return count >= 0 && count <= bytes.Length - offset;
         }
 
         private static bool SameStyle(TextStyle left, TextStyle right)
